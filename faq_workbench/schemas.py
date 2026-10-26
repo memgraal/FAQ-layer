@@ -1,9 +1,10 @@
 """Pydantic DTOs for the standalone FAQ HTTP API."""
 
-from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from faq_workbench.enums import FAQCategory, FAQPriority
 
 
 class StrictModel(BaseModel):
@@ -40,18 +41,10 @@ class PublicFAQItem(StrictModel):
 class AIAnalysisCluster(StrictModel):
     source_indexes: list[int] = Field(min_length=1)
     normalized_question: str = Field(min_length=1, max_length=1_000)
-    category: Literal[
-        "подбор и покупка",
-        "характеристики и совместимость",
-        "монтаж и настройка",
-        "эксплуатация и неисправности",
-        "гарантия и обслуживание",
-        "доставка и оплата",
-        "прочее",
-    ]
+    category: FAQCategory
     frequency: int = Field(ge=1)
     faq_score: int = Field(ge=0, le=100)
-    priority: Literal["высокий", "средний", "низкий", "проверить"]
+    priority: FAQPriority
     rationale: str = Field(min_length=1, max_length=1_000)
     answer: str = Field(default="", max_length=4_000)
 
