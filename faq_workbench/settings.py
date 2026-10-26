@@ -4,7 +4,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     ai_service_url: str = "http://127.0.0.1:8000"
+    # Shared internal secret for Workbench -> AI service calls. The old name is
+    # kept as a migration fallback for existing local environments.
+    ai_service_admin_key: str = ""
     ai_admin_api_key: str = ""
+
+    @property
+    def effective_ai_service_admin_key(self) -> str:
+        return self.ai_service_admin_key or self.ai_admin_api_key
     ai_api_timeout_seconds: float = Field(default=90, ge=1, le=300)
     api_rate_limit_max_requests: int = Field(default=120, ge=1, le=100_000)
     api_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)

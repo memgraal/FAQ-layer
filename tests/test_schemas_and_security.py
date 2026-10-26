@@ -1,10 +1,13 @@
 from uuid import uuid4
+from typing import cast
 
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from faq_workbench.api import _normalized, _redact, require_faq_admin
+from faq_workbench.api import _normalized, _redact, publish_candidate, require_faq_admin
+from faq_workbench.database import FAQCandidate
 from faq_workbench.schemas import QuestionSubmission, validate_ai_analysis_response
 from faq_workbench.settings import settings
 
@@ -13,12 +16,14 @@ def test_question_submission_accepts_optional_idempotency_metadata():
     event_id = uuid4()
     payload = QuestionSubmission(
         question="Как оплатить заказ?",
+        answer="Оплата доступна картой после подтверждения заказа.",
         conversation_id="conversation-1",
         event_id=event_id,
     )
 
     assert payload.event_id == event_id
     assert payload.conversation_id == "conversation-1"
+    assert payload.answer.startswith("Оплата")
 
 
 @pytest.mark.parametrize("question", ["", "ab", "x" * 1_001])
@@ -29,7 +34,7 @@ def test_question_submission_rejects_invalid_length(question):
 
 def test_question_submission_rejects_unknown_fields():
     with pytest.raises(ValidationError):
-        QuestionSubmission(question="Как оплатить заказ?", role="admin")
+        QuestionSubmission.model_validate({"question": "Как оплатить заказ?", "role": "admin"})
 
 
 def test_normalization_and_redaction_happen_before_aggregation():
@@ -55,6 +60,69 @@ async def test_admin_auth_rejects_unconfigured_and_wrong_keys(monkeypatch):
 async def test_admin_auth_accepts_matching_key(monkeypatch):
     monkeypatch.setattr(settings, "admin_api_key", "expected-secret")
     assert await require_faq_admin("expected-secret") is None
+
+
+class _CandidateSession:
+    def __init__(self, candidate):
+        self.candidate = candidate
+        self.committed = False
+
+    async def get(self, _model, _candidate_id):
+        return self.candidate
+
+    async def commit(self):
+        self.committed = True
+
+
+@pytest.mark.asyncio
+async def test_empty_candidate_cannot_be_published():
+    fake_session = _CandidateSession(FAQCandidate(
+        id=1,
+        category="прочее",
+        normalized_question="Неизвестный вопрос",
+        answer="",
+        frequency=1,
+        faq_score=0,
+        priority="проверить",
+        rationale="Нужна ручная проверка.",
+        source_indexes=[1],
+        source_questions=[],
+        source_question_ids=[],
+        is_published=False,
+    ))
+    session = cast(AsyncSession, fake_session)
+
+    with pytest.raises(HTTPException) as error:
+        await publish_candidate(1, session=session)
+
+    assert error.value.status_code == 422
+    assert fake_session.committed is False
+
+
+@pytest.mark.asyncio
+async def test_candidate_with_answer_can_be_published():
+    candidate = FAQCandidate(
+        id=1,
+        category="монтаж и настройка",
+        normalized_question="Как подключить датчик?",
+        answer="Откройте настройки и запустите добавление датчика.",
+        frequency=2,
+        faq_score=80,
+        priority="высокий",
+        rationale="Частый вопрос.",
+        source_indexes=[1],
+        source_questions=[],
+        source_question_ids=[],
+        is_published=False,
+    )
+    fake_session = _CandidateSession(candidate)
+    session = cast(AsyncSession, fake_session)
+
+    result = await publish_candidate(1, session=session)
+
+    assert result == {"published": True}
+    assert candidate.is_published is True
+    assert fake_session.committed is True
 
 
 def test_ai_analysis_contract_requires_complete_unique_question_coverage():

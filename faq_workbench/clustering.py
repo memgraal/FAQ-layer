@@ -17,7 +17,7 @@ class SemanticQuestionGroup:
         return sum(question.occurrence_count for question in self.members)
 
     def analysis_input(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "text": self.representative.question_text,
             "frequency": self.frequency,
             "variants": [
@@ -26,6 +26,14 @@ class SemanticQuestionGroup:
                 if question.id != self.representative.id
             ][:5],
         }
+        answer_context = [
+            answer
+            for question in self.members
+            for answer in (getattr(question, "answer_examples", None) or [])
+        ][:5]
+        if answer_context:
+            payload["answer_context"] = answer_context
+        return payload
 
 
 def cluster_questions(

@@ -1,14 +1,16 @@
 """Public question collection and protected FAQ publication endpoints."""
 
 import hmac
+import asyncio
 import logging
 import re
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Security
 from fastapi.concurrency import run_in_threadpool
+from fastapi.security import APIKeyHeader
 from sqlalchemy import delete, desc, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,12 +27,21 @@ from faq_workbench.schemas import (
     validate_ai_analysis_response,
 )
 from faq_workbench.settings import settings
+from faq_workbench.relevance import classify_relevance
 
 router = APIRouter(prefix="/api", tags=["FAQ"])
 logger = logging.getLogger("faq_workbench.api")
+_automatic_rebuild_lock = asyncio.Lock()
+_faq_admin_key_header = APIKeyHeader(
+    name="X-FAQ-Admin-Key",
+    scheme_name="FAQAdminKey",
+    auto_error=False,
+)
 
 
-async def require_faq_admin(x_faq_admin_key: str | None = Header(default=None)) -> None:
+async def require_faq_admin(
+    x_faq_admin_key: str | None = Security(_faq_admin_key_header),
+) -> None:
     if not settings.admin_api_key:
         raise HTTPException(status_code=503, detail="Административный API FAQ не настроен.")
     if x_faq_admin_key is None or not hmac.compare_digest(x_faq_admin_key, settings.admin_api_key):
@@ -52,13 +63,37 @@ async def _session(request: Request):
         yield session
 
 
+async def _run_automatic_rebuild(request: Request) -> None:
+    """Run thresholded FAQ processing after ingestion without another client call."""
+    async with _automatic_rebuild_lock:
+        try:
+            async with request.app.state.session_factory() as session:
+                await _rebuild_candidates(request=request, limit=100, force=False, session=session)
+        except HTTPException as exc:
+            # Threshold skips, an active lease, and an empty corpus are expected.
+            if exc.status_code not in {409}:
+                log_event(logger, logging.ERROR, "faq.automatic_rebuild_failed", status_code=exc.status_code)
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "faq.automatic_rebuild_failed", error_type=type(exc).__name__)
+
+
 @router.post("/questions", status_code=202)
 async def submit_question(
     payload: QuestionSubmission,
     session: AsyncSession = Depends(_session),
+    request: Request = None,
+    background_tasks: BackgroundTasks = None,
 ) -> dict[str, str | bool]:
     """Store a submitted chat question; event_id makes client retries idempotent."""
+
     text = _redact(payload.question)
+    decision = classify_relevance(text, _redact(payload.answer))
+    event_id = str(payload.event_id or uuid4())
+
+    if not decision.relevant:
+        log_event(logger, logging.INFO, "faq.question_filtered", reason=decision.reason)
+        return {"accepted": False, "event_id": event_id, "reason": decision.reason}
+
     normalized = _normalized(text)
     if len(normalized) < 3:
         raise HTTPException(status_code=422, detail="После обработки вопрос слишком короткий.")
@@ -67,29 +102,34 @@ async def submit_question(
     question_insert = insert(FAQQuestion).values(
         normalized_text=normalized,
         question_text=text,
+        answer_examples=[_redact(payload.answer)] if payload.answer else [],
         occurrence_count=0,
         first_seen_at=now,
         last_seen_at=now,
     ).on_conflict_do_nothing(index_elements=[FAQQuestion.normalized_text]).returning(FAQQuestion.id)
+
     question_id = (await session.execute(question_insert)).scalar_one_or_none()
+
     if question_id is None:
         question_id = (await session.execute(
             select(FAQQuestion.id).where(FAQQuestion.normalized_text == normalized).with_for_update()
         )).scalar_one()
 
-    event_id = str(payload.event_id or uuid4())
     event_insert = insert(FAQQuestionEvent).values(
         event_id=event_id,
         question_id=question_id,
         conversation_id=payload.conversation_id,
     ).on_conflict_do_nothing(index_elements=[FAQQuestionEvent.event_id]).returning(FAQQuestionEvent.event_id)
+
     inserted_event = (await session.execute(event_insert)).scalar_one_or_none()
+
     if not inserted_event:
         existing_question_id = (await session.execute(
             select(FAQQuestionEvent.question_id).where(
                 FAQQuestionEvent.event_id == event_id
             )
         )).scalar_one_or_none()
+
         if existing_question_id != question_id:
             # Reusing an idempotency key for a different question must not leave
             # an uncounted aggregate row behind or acknowledge the wrong event.
@@ -98,9 +138,10 @@ async def submit_question(
                 status_code=409,
                 detail="event_id уже использован для другого вопроса.",
             )
+
     if inserted_event:
         await session.execute(
-            FAQQuestion.__table__.update()
+            update(FAQQuestion)
             .where(FAQQuestion.id == question_id)
             .values(occurrence_count=FAQQuestion.occurrence_count + 1, last_seen_at=now)
         )
@@ -108,29 +149,44 @@ async def submit_question(
         # when a known question repeats.
         await session.execute(
             update(FAQCandidate)
-            .where(FAQCandidate.source_question_ids.contains([question_id]))
+            .where(FAQCandidate.source_question_ids.contains([str(question_id)]))
             .values(frequency=FAQCandidate.frequency + 1)
         )
+        question = await session.get(FAQQuestion, question_id)
+        if question is not None and payload.answer:
+            safe_answer = _redact(payload.answer)
+            examples = list(question.answer_examples or [])
+            if safe_answer not in examples:
+                question.answer_examples = (examples + [safe_answer])[-5:]
+
     await session.commit()
+
+    if request is not None and background_tasks is not None:
+        background_tasks.add_task(_run_automatic_rebuild, request)
+
     log_event(logger, logging.INFO, "faq.question_received", duplicate_event=not bool(inserted_event))
+
     return {"accepted": True, "event_id": event_id}
 
 
 @router.get("/faq")
 async def get_published_faq(session: AsyncSession = Depends(_session)) -> dict[str, list[PublicFAQItem]]:
     result = await session.execute(
-        select(FAQCandidate).where(FAQCandidate.is_published.is_(True))
+        select(FAQCandidate).where(
+            FAQCandidate.is_published.is_(True),
+            FAQCandidate.answer.is_not(None),
+            FAQCandidate.answer != "",
+        )
         .order_by(desc(FAQCandidate.frequency), FAQCandidate.id)
     )
     candidates = list(result.scalars())
     return {"items": [
-        PublicFAQItem(id=row.id, category=row.category, question=row.normalized_question)
+        PublicFAQItem(id=row.id, category=row.category, question=row.normalized_question, answer=row.answer)
         for row in candidates
     ]}
 
 
-@router.post("/admin/faq/rebuild", dependencies=[Depends(require_faq_admin)])
-async def rebuild_candidates(
+async def _rebuild_candidates(
     request: Request,
     limit: int = 100,
     force: bool = False,
@@ -155,6 +211,7 @@ async def rebuild_candidates(
         return {"status": "in_progress", "total_events": total_events}
 
     new_questions = max(0, total_questions - state.last_analyzed_question_count)
+
     if not should_rebuild_candidates(
         force=force,
         new_questions=new_questions,
@@ -163,6 +220,14 @@ async def rebuild_candidates(
         min_new_questions=settings.analysis_min_new_questions,
         min_interval_hours=settings.analysis_min_interval_hours,
     ):
+        log_event(
+            logger,
+            logging.INFO,
+            "faq.analysis_skipped",
+            total_questions=total_questions,
+            new_questions=new_questions,
+            required_new_questions=settings.analysis_min_new_questions,
+        )
         await session.rollback()
         return {
             "status": "skipped",
@@ -173,6 +238,13 @@ async def rebuild_candidates(
 
     state.lock_until = now + timedelta(minutes=settings.analysis_lock_minutes)
     await session.commit()
+    log_event(
+        logger,
+        logging.INFO,
+        "faq.analysis_started",
+        total_questions=total_questions,
+        new_questions=new_questions,
+    )
 
     try:
         result = await session.execute(
@@ -210,7 +282,12 @@ async def rebuild_candidates(
             raise HTTPException(status_code=409, detail="Не удалось сформировать группы вопросов.")
         group_sources = {
             index: [
-                {"id": question.id, "question": question.question_text, "frequency": question.occurrence_count}
+                {
+                    "id": question.id,
+                    "question": question.question_text,
+                    "frequency": question.occurrence_count,
+                    "answer_context": list(question.answer_examples or []),
+                }
                 for question in group.members
             ]
             for index, group in enumerate(groups, start=1)
@@ -220,14 +297,20 @@ async def rebuild_candidates(
         await session.rollback()
 
         client: httpx.AsyncClient = request.app.state.ai_client
-        if not settings.ai_admin_api_key:
+        if not settings.effective_ai_service_admin_key:
             raise HTTPException(status_code=503, detail="Не настроен доступ к API основной AI-системы.")
         response = await client.post(
             "/api/admin/faq/analyze",
-            headers={"X-Admin-Key": settings.ai_admin_api_key},
+            headers={"X-Admin-Key": settings.effective_ai_service_admin_key},
             json={"questions": analysis_questions},
         )
         if response.is_error:
+            log_event(
+                logger,
+                logging.WARNING,
+                "faq.ai_service_rejected",
+                upstream_status_code=response.status_code,
+            )
             raise HTTPException(status_code=502, detail="AI-система отклонила анализ FAQ.")
 
         try:
@@ -246,7 +329,11 @@ async def rebuild_candidates(
         saved: list[CandidateResponse] = []
         for item in candidates:
             source_data = [
-                {"question": source["question"], "frequency": source["frequency"]}
+                {
+                    "question": source["question"],
+                    "frequency": source["frequency"],
+                    "answer_context": source.get("answer_context", []),
+                }
                 for source_index in item.source_indexes
                 for source in group_sources.get(source_index, [])
             ]
@@ -258,6 +345,7 @@ async def rebuild_candidates(
             candidate = FAQCandidate(
                 category=item.category,
                 normalized_question=item.normalized_question,
+                answer=item.answer,
                 frequency=item.frequency,
                 faq_score=item.faq_score,
                 priority=item.priority,
@@ -273,6 +361,7 @@ async def rebuild_candidates(
                 id=candidate.id,
                 category=candidate.category,
                 question=candidate.normalized_question,
+                answer=candidate.answer,
                 frequency=candidate.frequency,
                 score=candidate.faq_score,
                 priority=candidate.priority,
@@ -302,21 +391,25 @@ async def rebuild_candidates(
             "items": saved,
         }
     except httpx.TimeoutException as exc:
-        await _release_analysis_lease(session)
+        await _release_analysis_lease(session, cooldown=True)
         raise HTTPException(status_code=504, detail="AI-система не успела завершить анализ.") from exc
     except httpx.HTTPError as exc:
-        await _release_analysis_lease(session)
+        await _release_analysis_lease(session, cooldown=True)
         raise HTTPException(status_code=502, detail="Не удалось связаться с AI-системой.") from exc
     except Exception:
-        await _release_analysis_lease(session)
+        await _release_analysis_lease(session, cooldown=True)
         raise
 
 
-async def _release_analysis_lease(session: AsyncSession) -> None:
+async def _release_analysis_lease(session: AsyncSession, *, cooldown: bool = False) -> None:
     await session.rollback()
     state = await session.get(FAQAnalysisState, 1)
     if state is not None:
-        state.lock_until = None
+        state.lock_until = (
+            datetime.now(timezone.utc) + timedelta(minutes=settings.analysis_lock_minutes)
+            if cooldown
+            else None
+        )
         await session.commit()
 
 
@@ -331,6 +424,7 @@ async def get_candidates(session: AsyncSession = Depends(_session)) -> dict[str,
         score=row.faq_score,
         priority=row.priority,
         rationale=row.rationale,
+        answer=row.answer,
         source_questions=row.source_questions,
         published=row.is_published,
     ) for row in result.scalars()]}
@@ -362,6 +456,11 @@ async def publish_candidate(candidate_id: int, session: AsyncSession = Depends(_
     candidate = await session.get(FAQCandidate, candidate_id)
     if candidate is None:
         raise HTTPException(status_code=404, detail="Кандидат FAQ не найден.")
+    if not candidate.answer.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="Нельзя опубликовать FAQ без проверенного ответа.",
+        )
     candidate.is_published = True
     await session.commit()
     log_event(logger, logging.INFO, "faq.candidate_published", candidate_id=candidate_id)

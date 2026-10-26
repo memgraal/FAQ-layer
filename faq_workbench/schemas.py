@@ -12,6 +12,7 @@ class StrictModel(BaseModel):
 
 class QuestionSubmission(StrictModel):
     question: str = Field(min_length=3, max_length=1_000)
+    answer: str = Field(default="", max_length=4_000)
     conversation_id: str | None = Field(default=None, max_length=128)
     event_id: UUID | None = None
 
@@ -20,6 +21,7 @@ class CandidateResponse(StrictModel):
     id: int | None = None
     category: str
     question: str
+    answer: str = ""
     frequency: int
     score: int
     priority: str
@@ -32,6 +34,7 @@ class PublicFAQItem(StrictModel):
     id: int
     category: str
     question: str
+    answer: str = ""
 
 
 class AIAnalysisCluster(StrictModel):
@@ -50,6 +53,7 @@ class AIAnalysisCluster(StrictModel):
     faq_score: int = Field(ge=0, le=100)
     priority: Literal["высокий", "средний", "низкий", "проверить"]
     rationale: str = Field(min_length=1, max_length=1_000)
+    answer: str = Field(default="", max_length=4_000)
 
 
 class AIAnalysisResponse(StrictModel):

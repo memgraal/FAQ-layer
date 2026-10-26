@@ -23,8 +23,10 @@ class FakeSession:
         self.values = iter(values)
         self.committed = False
         self.rolled_back = False
+        self.execute_calls = 0
 
     async def execute(self, _statement):
+        self.execute_calls += 1
         return FakeResult(next(self.values))
 
     async def commit(self):
@@ -45,6 +47,18 @@ async def test_reusing_event_id_for_different_question_rolls_back_new_aggregate(
     assert error.value.status_code == 409
     assert session.rolled_back is True
     assert session.committed is False
+
+
+@pytest.mark.asyncio
+async def test_unrelated_question_is_acknowledged_without_database_work():
+    session = FakeSession([])
+    payload = QuestionSubmission(question="Какая погода завтра?")
+
+    result = await submit_question(payload, session=session)
+
+    assert result["accepted"] is False
+    assert result["reason"] == "no_platform_signal"
+    assert session.execute_calls == 0
 
 
 @pytest.mark.asyncio

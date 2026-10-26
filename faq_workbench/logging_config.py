@@ -10,6 +10,7 @@ request_id_context: contextvars.ContextVar[str] = contextvars.ContextVar("faq_re
 SAFE_FIELDS = {
     "event", "request_id", "method", "path", "status_code", "duration_ms",
     "error_type", "question_count", "candidate_count", "duplicate_event", "candidate_id",
+    "new_questions", "required_new_questions", "total_questions", "upstream_status_code",
 }
 
 

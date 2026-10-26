@@ -32,6 +32,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.ai_client = httpx.AsyncClient(
         base_url=settings.ai_service_url.rstrip("/"),
         timeout=settings.ai_api_timeout_seconds,
+        # Internal service-to-service calls must bypass workstation/system
+        # proxies. Otherwise localhost requests can be sent to the proxy and
+        # return an opaque 503 instead of reaching the AI service.
+        trust_env=False,
     )
     try:
         yield
@@ -53,7 +57,11 @@ app.add_middleware(
 @app.middleware("http")
 async def enforce_browser_origin(request: Request, call_next):
     origin = request.headers.get("origin")
-    if request.url.path in {"/api/questions", "/api/faq"} and not origin:
+    # Browser-origin validation is required for question ingestion, where the
+    # endpoint accepts user-submitted content. Public FAQ reads must also work
+    # for server-to-server clients and Swagger's generated curl, which do not
+    # send an Origin header.
+    if request.url.path == "/api/questions" and not origin:
         return JSONResponse(status_code=403, content={"detail": "Origin header is required."})
     if origin and origin.rstrip("/") not in settings.parsed_allowed_origins:
         return JSONResponse(status_code=403, content={"detail": "Origin is not allowed."})
