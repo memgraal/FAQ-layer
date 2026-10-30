@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 
 from faq_workbench.database import FAQQuestion
-from faq_workbench.embeddings import cosine_similarity
+from faq_workbench.services.embeddings import cosine_similarity
 
 
 @dataclass

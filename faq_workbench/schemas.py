@@ -1,5 +1,6 @@
 """Pydantic DTOs for the standalone FAQ HTTP API."""
 
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -16,6 +17,12 @@ class QuestionSubmission(StrictModel):
     answer: str = Field(default="", max_length=4_000)
     conversation_id: str | None = Field(default=None, max_length=128)
     event_id: UUID | None = None
+
+
+class QuestionSubmissionResponse(StrictModel):
+    accepted: bool
+    event_id: str
+    reason: str | None = None
 
 
 class CandidateResponse(StrictModel):
@@ -36,6 +43,44 @@ class PublicFAQItem(StrictModel):
     category: str
     question: str
     answer: str = ""
+
+
+class PublishedFAQResponse(StrictModel):
+    items: list[PublicFAQItem]
+
+
+class CandidateListResponse(StrictModel):
+    items: list[CandidateResponse]
+
+
+class QuestionFrequency(StrictModel):
+    question: str
+    frequency: int
+
+
+class QuestionFrequencyResponse(StrictModel):
+    total_events: int
+    items: list[QuestionFrequency]
+
+
+class CandidatePublicationResponse(StrictModel):
+    published: bool
+
+
+class AnalysisRebuildResponse(StrictModel):
+    status: Literal["in_progress", "skipped", "completed"]
+    reason: str | None = None
+    total_events: int | None = None
+    new_questions: int | None = None
+    required_new_questions: int | None = None
+    question_count: int | None = None
+    semantic_group_count: int | None = None
+    items: list[CandidateResponse] | None = None
+
+
+class HealthResponse(StrictModel):
+    status: Literal["ok"]
+    database: Literal["ok"]
 
 
 class AIAnalysisCluster(StrictModel):

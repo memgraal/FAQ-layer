@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from faq_workbench.batching import should_rebuild_candidates
+from faq_workbench.services.batching import should_rebuild_candidates
 
 
 NOW = datetime(2026, 10, 23, 12, tzinfo=timezone.utc)

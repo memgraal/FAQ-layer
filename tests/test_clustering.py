@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from faq_workbench.clustering import cluster_questions
+from faq_workbench.services.clustering import cluster_questions
 
 
 def question(identifier, text, frequency, embedding):

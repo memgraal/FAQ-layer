@@ -39,3 +39,13 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def validate_security_configuration(config: Settings = settings) -> None:
+    """Fail fast when an enabled administrative key is trivially guessable."""
+    for name, value in (
+        ("FAQ_ADMIN_API_KEY", config.admin_api_key),
+        ("FAQ_AI_SERVICE_ADMIN_KEY", config.effective_ai_service_admin_key),
+    ):
+        if value and len(value) < 32:
+            raise RuntimeError(f"{name} must contain at least 32 characters.")

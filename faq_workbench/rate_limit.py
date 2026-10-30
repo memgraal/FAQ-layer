@@ -20,11 +20,7 @@ class FAQRateLimiter:
             if queue is None:
                 self._prune_stale(now, window)
                 if len(self._requests) >= settings.api_rate_limit_max_clients:
-                    oldest = min(
-                        timestamp
-                        for requests in self._requests.values()
-                        for timestamp in requests
-                    )
+                    oldest = min(requests[0] for requests in self._requests.values())
                     return False, max(1, int(oldest + window - now + 0.999))
                 queue = deque()
                 self._requests[client_key] = queue

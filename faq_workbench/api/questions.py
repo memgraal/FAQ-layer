@@ -1,6 +1,5 @@
 """Public question collection and protected FAQ publication endpoints."""
 
-import hmac
 import asyncio
 import logging
 import re
@@ -8,44 +7,41 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Security
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.security import APIKeyHeader
 from sqlalchemy import delete, desc, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from faq_workbench.batching import should_rebuild_candidates
-from faq_workbench.clustering import cluster_questions
+from faq_workbench.services.batching import should_rebuild_candidates
+from faq_workbench.services.clustering import cluster_questions
+from faq_workbench.api.admin import (
+    get_candidates,
+    get_question_frequencies,
+    router as admin_router,
+    publish_candidate,
+    unpublish_candidate,
+)
 from faq_workbench.database import FAQAnalysisState, FAQCandidate, FAQQuestion, FAQQuestionEvent
-from faq_workbench.embeddings import embed_texts
+from faq_workbench.dependencies import get_session as _session
+from faq_workbench.dependencies import require_faq_admin
+from faq_workbench.services.embeddings import embed_texts
 from faq_workbench.logging_config import log_event
 from faq_workbench.schemas import (
+    AnalysisRebuildResponse,
     CandidateResponse,
     PublicFAQItem,
+    PublishedFAQResponse,
     QuestionSubmission,
+    QuestionSubmissionResponse,
     validate_ai_analysis_response,
 )
 from faq_workbench.settings import settings
-from faq_workbench.relevance import classify_relevance
+from faq_workbench.services.relevance import classify_relevance
 
 router = APIRouter(prefix="/api", tags=["FAQ"])
 logger = logging.getLogger("faq_workbench.api")
 _automatic_rebuild_lock = asyncio.Lock()
-_faq_admin_key_header = APIKeyHeader(
-    name="X-FAQ-Admin-Key",
-    scheme_name="FAQAdminKey",
-    auto_error=False,
-)
-
-
-async def require_faq_admin(
-    x_faq_admin_key: str | None = Security(_faq_admin_key_header),
-) -> None:
-    if not settings.admin_api_key:
-        raise HTTPException(status_code=503, detail="Административный API FAQ не настроен.")
-    if x_faq_admin_key is None or not hmac.compare_digest(x_faq_admin_key, settings.admin_api_key):
-        raise HTTPException(status_code=401, detail="Требуется доступ администратора FAQ.")
 
 
 def _redact(text: str) -> str:
@@ -56,11 +52,6 @@ def _redact(text: str) -> str:
 
 def _normalized(text: str) -> str:
     return " ".join(text.casefold().split())
-
-
-async def _session(request: Request):
-    async with request.app.state.session_factory() as session:
-        yield session
 
 
 async def _run_automatic_rebuild(request: Request) -> None:
@@ -77,13 +68,18 @@ async def _run_automatic_rebuild(request: Request) -> None:
             log_event(logger, logging.ERROR, "faq.automatic_rebuild_failed", error_type=type(exc).__name__)
 
 
-@router.post("/questions", status_code=202)
+@router.post(
+    "/questions",
+    status_code=202,
+    response_model=QuestionSubmissionResponse,
+    response_model_exclude_none=True,
+)
 async def submit_question(
     payload: QuestionSubmission,
+    request: Request,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(_session),
-    request: Request = None,
-    background_tasks: BackgroundTasks = None,
-) -> dict[str, str | bool]:
+) -> QuestionSubmissionResponse:
     """Store a submitted chat question; event_id makes client retries idempotent."""
 
     text = _redact(payload.question)
@@ -92,7 +88,9 @@ async def submit_question(
 
     if not decision.relevant:
         log_event(logger, logging.INFO, "faq.question_filtered", reason=decision.reason)
-        return {"accepted": False, "event_id": event_id, "reason": decision.reason}
+        return QuestionSubmissionResponse(
+            accepted=False, event_id=event_id, reason=decision.reason
+        )
 
     normalized = _normalized(text)
     if len(normalized) < 3:
@@ -109,6 +107,7 @@ async def submit_question(
     ).on_conflict_do_nothing(index_elements=[FAQQuestion.normalized_text]).returning(FAQQuestion.id)
 
     question_id = (await session.execute(question_insert)).scalar_one_or_none()
+    is_new_question = question_id is not None
 
     if question_id is None:
         question_id = (await session.execute(
@@ -161,16 +160,18 @@ async def submit_question(
 
     await session.commit()
 
-    if request is not None and background_tasks is not None:
+    if inserted_event and is_new_question:
         background_tasks.add_task(_run_automatic_rebuild, request)
 
     log_event(logger, logging.INFO, "faq.question_received", duplicate_event=not bool(inserted_event))
 
-    return {"accepted": True, "event_id": event_id}
+    return QuestionSubmissionResponse(accepted=True, event_id=event_id)
 
 
-@router.get("/faq")
-async def get_published_faq(session: AsyncSession = Depends(_session)) -> dict[str, list[PublicFAQItem]]:
+@router.get("/faq", response_model=PublishedFAQResponse)
+async def get_published_faq(
+    session: AsyncSession = Depends(_session),
+) -> PublishedFAQResponse:
     result = await session.execute(
         select(FAQCandidate).where(
             FAQCandidate.is_published.is_(True),
@@ -180,10 +181,17 @@ async def get_published_faq(session: AsyncSession = Depends(_session)) -> dict[s
         .order_by(desc(FAQCandidate.frequency), FAQCandidate.id)
     )
     candidates = list(result.scalars())
-    return {"items": [
-        PublicFAQItem(id=row.id, category=row.category, question=row.normalized_question, answer=row.answer)
-        for row in candidates
-    ]}
+    return PublishedFAQResponse(
+        items=[
+            PublicFAQItem(
+                id=row.id,
+                category=row.category,
+                question=row.normalized_question,
+                answer=row.answer,
+            )
+            for row in candidates
+        ]
+    )
 
 
 async def _rebuild_candidates(
@@ -191,7 +199,7 @@ async def _rebuild_candidates(
     limit: int = 100,
     force: bool = False,
     session: AsyncSession = Depends(_session),
-) -> dict[str, object]:
+) -> AnalysisRebuildResponse:
     """Thresholded batch analysis; chat submissions never call an AI model."""
     limit = max(1, min(limit, 100))
     now = datetime.now(timezone.utc)
@@ -208,7 +216,7 @@ async def _rebuild_candidates(
     )).scalar_one()
     if state.lock_until and state.lock_until > now:
         await session.rollback()
-        return {"status": "in_progress", "total_events": total_events}
+        return AnalysisRebuildResponse(status="in_progress", total_events=total_events)
 
     new_questions = max(0, total_questions - state.last_analyzed_question_count)
 
@@ -229,12 +237,12 @@ async def _rebuild_candidates(
             required_new_questions=settings.analysis_min_new_questions,
         )
         await session.rollback()
-        return {
-            "status": "skipped",
-            "reason": "below_threshold_or_interval",
-            "new_questions": new_questions,
-            "required_new_questions": settings.analysis_min_new_questions,
-        }
+        return AnalysisRebuildResponse(
+            status="skipped",
+            reason="below_threshold_or_interval",
+            new_questions=new_questions,
+            required_new_questions=settings.analysis_min_new_questions,
+        )
 
     state.lock_until = now + timedelta(minutes=settings.analysis_lock_minutes)
     await session.commit()
@@ -326,7 +334,7 @@ async def _rebuild_candidates(
 
         candidates = analysis.clusters
         await session.execute(delete(FAQCandidate).where(FAQCandidate.is_published.is_(False)))
-        saved: list[CandidateResponse] = []
+        saved_candidates: list[FAQCandidate] = []
         for item in candidates:
             source_data = [
                 {
@@ -356,8 +364,12 @@ async def _rebuild_candidates(
                 is_published=False,
             )
             session.add(candidate)
-            await session.flush()
-            saved.append(CandidateResponse(
+            saved_candidates.append(candidate)
+
+        # Flush the whole candidate batch once instead of one database round trip per row.
+        await session.flush()
+        saved = [
+            CandidateResponse(
                 id=candidate.id,
                 category=candidate.category,
                 question=candidate.normalized_question,
@@ -366,8 +378,10 @@ async def _rebuild_candidates(
                 score=candidate.faq_score,
                 priority=candidate.priority,
                 rationale=candidate.rationale,
-                source_questions=source_data,
-            ))
+                source_questions=candidate.source_questions,
+            )
+            for candidate in saved_candidates
+        ]
 
         state = await session.get(FAQAnalysisState, 1)
         assert state is not None
@@ -382,14 +396,14 @@ async def _rebuild_candidates(
             question_count=len(source_questions),
             candidate_count=len(saved),
         )
-        return {
-            "status": "completed",
-            "total_events": total_events,
-            "new_questions": new_questions,
-            "question_count": len(source_questions),
-            "semantic_group_count": len(groups),
-            "items": saved,
-        }
+        return AnalysisRebuildResponse(
+            status="completed",
+            total_events=total_events,
+            new_questions=new_questions,
+            question_count=len(source_questions),
+            semantic_group_count=len(groups),
+            items=saved,
+        )
     except httpx.TimeoutException as exc:
         await _release_analysis_lease(session, cooldown=True)
         raise HTTPException(status_code=504, detail="AI-система не успела завершить анализ.") from exc
@@ -413,66 +427,4 @@ async def _release_analysis_lease(session: AsyncSession, *, cooldown: bool = Fal
         await session.commit()
 
 
-@router.get("/admin/faq/candidates", dependencies=[Depends(require_faq_admin)])
-async def get_candidates(session: AsyncSession = Depends(_session)) -> dict[str, list[CandidateResponse]]:
-    result = await session.execute(select(FAQCandidate).order_by(desc(FAQCandidate.frequency), FAQCandidate.id))
-    return {"items": [CandidateResponse(
-        id=row.id,
-        category=row.category,
-        question=row.normalized_question,
-        frequency=row.frequency,
-        score=row.faq_score,
-        priority=row.priority,
-        rationale=row.rationale,
-        answer=row.answer,
-        source_questions=row.source_questions,
-        published=row.is_published,
-    ) for row in result.scalars()]}
-
-
-@router.get("/admin/faq/questions", dependencies=[Depends(require_faq_admin)])
-async def get_question_frequencies(
-    limit: int = 100,
-    session: AsyncSession = Depends(_session),
-) -> dict[str, object]:
-    limit = max(1, min(limit, 500))
-    total_events = await session.scalar(select(func.count()).select_from(FAQQuestionEvent)) or 0
-    result = await session.execute(
-        select(FAQQuestion.question_text, FAQQuestion.occurrence_count)
-        .order_by(desc(FAQQuestion.occurrence_count), desc(FAQQuestion.last_seen_at))
-        .limit(limit)
-    )
-    return {
-        "total_events": total_events,
-        "items": [
-            {"question": question, "frequency": frequency}
-            for question, frequency in result.all()
-        ],
-    }
-
-
-@router.post("/admin/faq/candidates/{candidate_id}/publish", dependencies=[Depends(require_faq_admin)])
-async def publish_candidate(candidate_id: int, session: AsyncSession = Depends(_session)) -> dict[str, bool]:
-    candidate = await session.get(FAQCandidate, candidate_id)
-    if candidate is None:
-        raise HTTPException(status_code=404, detail="Кандидат FAQ не найден.")
-    if not candidate.answer.strip():
-        raise HTTPException(
-            status_code=422,
-            detail="Нельзя опубликовать FAQ без проверенного ответа.",
-        )
-    candidate.is_published = True
-    await session.commit()
-    log_event(logger, logging.INFO, "faq.candidate_published", candidate_id=candidate_id)
-    return {"published": True}
-
-
-@router.delete("/admin/faq/candidates/{candidate_id}", dependencies=[Depends(require_faq_admin)])
-async def unpublish_candidate(candidate_id: int, session: AsyncSession = Depends(_session)) -> dict[str, bool]:
-    candidate = await session.get(FAQCandidate, candidate_id)
-    if candidate is None:
-        raise HTTPException(status_code=404, detail="Кандидат FAQ не найден.")
-    candidate.is_published = False
-    await session.commit()
-    log_event(logger, logging.INFO, "faq.candidate_unpublished", candidate_id=candidate_id)
-    return {"published": False}
+router.include_router(admin_router)

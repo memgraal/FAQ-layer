@@ -1,4 +1,4 @@
-from faq_workbench.relevance import classify_relevance
+from faq_workbench.services.relevance import classify_relevance
 
 
 def test_filters_greeting_without_touching_database():

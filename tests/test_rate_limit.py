@@ -1,7 +1,10 @@
+from collections import deque
+
 import httpx
 import pytest
 
 from faq_workbench.main import app
+from faq_workbench import rate_limit as rate_limit_module
 from faq_workbench.rate_limit import rate_limiter
 from faq_workbench.settings import settings
 
@@ -24,3 +27,20 @@ async def test_faq_http_api_has_bounded_rate_limit(monkeypatch):
     assert first.status_code == 404
     assert second.status_code == 429
     assert int(second.headers["Retry-After"]) >= 1
+
+
+@pytest.mark.asyncio
+async def test_full_client_table_uses_oldest_active_window(monkeypatch):
+    monkeypatch.setattr(settings, "api_rate_limit_max_clients", 2)
+    monkeypatch.setattr(settings, "api_rate_limit_window_seconds", 60)
+    monkeypatch.setattr(rate_limit_module, "monotonic", lambda: 1_000.0)
+    limiter = rate_limit_module.FAQRateLimiter()
+    limiter._requests = {
+        "client-a": deque([950.0, 960.0, 990.0]),
+        "client-b": deque([955.0]),
+    }
+
+    allowed, retry_after = await limiter.check("client-c")
+
+    assert allowed is False
+    assert retry_after == 10

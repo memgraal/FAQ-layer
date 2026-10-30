@@ -8,9 +8,10 @@ from typing import AsyncIterator
 from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.middleware.base import RequestResponseEndpoint
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -18,7 +19,8 @@ from faq_workbench.api import router
 from faq_workbench.database import create_database
 from faq_workbench.logging_config import configure_logging, log_event, request_id_context
 from faq_workbench.rate_limit import rate_limiter
-from faq_workbench.settings import settings
+from faq_workbench.schemas import HealthResponse
+from faq_workbench.settings import settings, validate_security_configuration
 
 configure_logging(settings.log_level)
 logger = logging.getLogger("faq_workbench.http")
@@ -26,6 +28,7 @@ logger = logging.getLogger("faq_workbench.http")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    validate_security_configuration()
     session_factory, engine = create_database(settings.database_url)
     app.state.session_factory = session_factory
     app.state.engine = engine
@@ -49,13 +52,16 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.parsed_allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-FAQ-Admin-Key", "X-Request-ID"],
 )
 
 
 @app.middleware("http")
-async def enforce_browser_origin(request: Request, call_next):
+async def enforce_browser_origin(
+    request: Request,
+    call_next: RequestResponseEndpoint,
+) -> Response:
     origin = request.headers.get("origin")
     # Browser-origin validation is required for question ingestion, where the
     # endpoint accepts user-submitted content. Public FAQ reads must also work
@@ -69,7 +75,10 @@ async def enforce_browser_origin(request: Request, call_next):
 
 
 @app.middleware("http")
-async def enforce_rate_limit(request: Request, call_next):
+async def enforce_rate_limit(
+    request: Request,
+    call_next: RequestResponseEndpoint,
+) -> Response:
     if request.url.path in {"/health", "/openapi.json", "/docs", "/redoc"}:
         return await call_next(request)
     client_key = request.client.host if request.client else "unknown"
@@ -84,7 +93,10 @@ async def enforce_rate_limit(request: Request, call_next):
 
 
 @app.middleware("http")
-async def request_logging(request: Request, call_next):
+async def request_logging(
+    request: Request,
+    call_next: RequestResponseEndpoint,
+) -> Response:
     supplied_id = request.headers.get("X-Request-ID", "")
     request_id = supplied_id if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", supplied_id) else str(uuid4())
     token = request_id_context.set(request_id)
@@ -120,9 +132,9 @@ async def request_logging(request: Request, call_next):
 app.include_router(router)
 
 
-@app.get("/health", tags=["system"])
-async def health() -> dict[str, str]:
+@app.get("/health", tags=["system"], response_model=HealthResponse)
+async def health() -> HealthResponse:
     engine: AsyncEngine = app.state.engine
     async with engine.connect() as connection:
         await connection.execute(text("SELECT 1"))
-    return {"status": "ok", "database": "ok"}
+    return HealthResponse(status="ok", database="ok")

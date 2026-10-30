@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from faq_workbench.api import _normalized, _redact, publish_candidate, require_faq_admin
 from faq_workbench.database import FAQCandidate
 from faq_workbench.schemas import QuestionSubmission, validate_ai_analysis_response
-from faq_workbench.settings import settings
+from faq_workbench.settings import Settings, settings, validate_security_configuration
 
 
 def test_question_submission_accepts_optional_idempotency_metadata():
@@ -60,6 +60,11 @@ async def test_admin_auth_rejects_unconfigured_and_wrong_keys(monkeypatch):
 async def test_admin_auth_accepts_matching_key(monkeypatch):
     monkeypatch.setattr(settings, "admin_api_key", "expected-secret")
     assert await require_faq_admin("expected-secret") is None
+
+
+def test_security_configuration_rejects_short_admin_key():
+    with pytest.raises(RuntimeError, match="32 characters"):
+        validate_security_configuration(Settings(admin_api_key="too-short"))
 
 
 class _CandidateSession:
@@ -120,7 +125,7 @@ async def test_candidate_with_answer_can_be_published():
 
     result = await publish_candidate(1, session=session)
 
-    assert result == {"published": True}
+    assert result.model_dump() == {"published": True}
     assert candidate.is_published is True
     assert fake_session.committed is True
 

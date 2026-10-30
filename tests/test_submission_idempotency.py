@@ -1,7 +1,8 @@
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
+from starlette.requests import Request
 
 from faq_workbench.api import submit_question
 from faq_workbench.schemas import QuestionSubmission
@@ -35,6 +36,13 @@ class FakeSession:
     async def rollback(self):
         self.rolled_back = True
 
+    async def get(self, _model, _identifier):
+        return None
+
+
+def _test_request() -> Request:
+    return Request({"type": "http", "method": "POST", "path": "/api/questions", "headers": []})
+
 
 @pytest.mark.asyncio
 async def test_reusing_event_id_for_different_question_rolls_back_new_aggregate():
@@ -42,7 +50,12 @@ async def test_reusing_event_id_for_different_question_rolls_back_new_aggregate(
     payload = QuestionSubmission(question="Как оформить возврат?", event_id=uuid4())
 
     with pytest.raises(HTTPException) as error:
-        await submit_question(payload, session=session)
+        await submit_question(
+            payload,
+            request=_test_request(),
+            background_tasks=BackgroundTasks(),
+            session=session,
+        )
 
     assert error.value.status_code == 409
     assert session.rolled_back is True
@@ -54,10 +67,15 @@ async def test_unrelated_question_is_acknowledged_without_database_work():
     session = FakeSession([])
     payload = QuestionSubmission(question="Какая погода завтра?")
 
-    result = await submit_question(payload, session=session)
+    result = await submit_question(
+        payload,
+        request=_test_request(),
+        background_tasks=BackgroundTasks(),
+        session=session,
+    )
 
-    assert result["accepted"] is False
-    assert result["reason"] == "no_platform_signal"
+    assert result.accepted is False
+    assert result.reason == "no_platform_signal"
     assert session.execute_calls == 0
 
 
@@ -65,12 +83,35 @@ async def test_unrelated_question_is_acknowledged_without_database_work():
 async def test_retry_of_same_question_event_is_acknowledged_without_increment():
     session = FakeSession([None, "existing-question-id", None, "existing-question-id"])
     payload = QuestionSubmission(question="Как оформить возврат?", event_id=uuid4())
+    background_tasks = BackgroundTasks()
 
-    result = await submit_question(payload, session=session)
+    result = await submit_question(
+        payload,
+        request=_test_request(),
+        background_tasks=background_tasks,
+        session=session,
+    )
 
-    assert result["accepted"] is True
+    assert result.accepted is True
     assert session.committed is True
     assert session.rolled_back is False
+    assert background_tasks.tasks == []
+
+
+@pytest.mark.asyncio
+async def test_new_aggregate_question_schedules_one_analysis_check():
+    session = FakeSession(["new-question-id", "new-event-id", None, None])
+    background_tasks = BackgroundTasks()
+
+    result = await submit_question(
+        QuestionSubmission(question="Как оформить возврат?", event_id=uuid4()),
+        request=_test_request(),
+        background_tasks=background_tasks,
+        session=session,
+    )
+
+    assert result.accepted is True
+    assert len(background_tasks.tasks) == 1
 
 
 @pytest.mark.asyncio
@@ -79,7 +120,12 @@ async def test_reusing_event_id_for_another_existing_question_returns_conflict()
     payload = QuestionSubmission(question="Как изменить адрес доставки?", event_id=uuid4())
 
     with pytest.raises(HTTPException) as error:
-        await submit_question(payload, session=session)
+        await submit_question(
+            payload,
+            request=_test_request(),
+            background_tasks=BackgroundTasks(),
+            session=session,
+        )
 
     assert error.value.status_code == 409
     assert session.rolled_back is True
