@@ -6,7 +6,13 @@ from faq_workbench.api.admin import (
     publish_candidate,
     unpublish_candidate,
 )
-from faq_workbench.api.questions import _normalized, _redact, router, submit_question
+from faq_workbench.api.questions import (
+    _normalized,
+    _redact,
+    router,
+    search_published_faq,
+    submit_question,
+)
 from faq_workbench.dependencies import require_faq_admin
 
 __all__ = [
@@ -17,6 +23,7 @@ __all__ = [
     "publish_candidate",
     "require_faq_admin",
     "router",
+    "search_published_faq",
     "submit_question",
     "unpublish_candidate",
 ]

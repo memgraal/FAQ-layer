@@ -47,7 +47,10 @@ uvicorn faq_workbench.main:app --host 0.0.0.0 --port 8010
 Alembic-миграции к PostgreSQL и собирает Docker-образ сервиса.
 
 Сервис доступен по `http://localhost:8010`, OpenAPI — `/docs`, проверка состояния
-PostgreSQL — `GET /health`. Схема PostgreSQL версионируется миграциями Alembic.
+PostgreSQL — `GET /health`. Опубликованные FAQ доступны через `GET /api/faq`, а
+retrieval для RAG — через `GET /api/faq/search?query=...&limit=5`. Поиск возвращает
+только опубликованные пункты с непустым проверенным ответом; черновики в контекст
+агента не попадают. Схема PostgreSQL версионируется миграциями Alembic.
 Для новой базы выполните `alembic upgrade head`. Если таблицы уже созданы предыдущей
 версией через `create_all`, сначала сверьте их со схемой первого revision, затем
 выполните `alembic stamp 20261023_01 && alembic upgrade head`.

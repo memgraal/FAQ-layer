@@ -73,6 +73,9 @@ async def test_candidate_can_be_published_and_returned_by_public_faq(monkeypatch
                 headers={"X-FAQ-Admin-Key": "a" * 32},
             )
             public_faq = await client.get("/api/faq")
+            searched_faq = await client.get(
+                "/api/faq/search", params={"query": "оплатить заказ"}
+            )
     finally:
         app.dependency_overrides.pop(get_session, None)
 
@@ -92,3 +95,5 @@ async def test_candidate_can_be_published_and_returned_by_public_faq(monkeypatch
             }
         ]
     }
+    assert searched_faq.status_code == 200
+    assert searched_faq.json() == public_faq.json()

@@ -7,9 +7,9 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import delete, desc, func, select, update
+from sqlalchemy import delete, desc, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -190,6 +190,42 @@ async def get_published_faq(
                 answer=row.answer,
             )
             for row in candidates
+        ]
+    )
+
+
+@router.get("/faq/search", response_model=PublishedFAQResponse)
+async def search_published_faq(
+    query: str = Query(min_length=2, max_length=1_000),
+    limit: int = Query(default=5, ge=1, le=20),
+    session: AsyncSession = Depends(_session),
+) -> PublishedFAQResponse:
+    """Retrieve reviewed FAQ answers for RAG without exposing draft candidates."""
+    terms = list(dict.fromkeys(re.findall(r"[\w-]{2,}", query.casefold())))[:12]
+    if not terms:
+        return PublishedFAQResponse(items=[])
+    document = func.lower(
+        FAQCandidate.normalized_question + " " + FAQCandidate.answer
+    )
+    result = await session.execute(
+        select(FAQCandidate).where(
+            FAQCandidate.is_published.is_(True),
+            FAQCandidate.answer.is_not(None),
+            FAQCandidate.answer != "",
+            or_(*(document.contains(term) for term in terms)),
+        )
+        .order_by(desc(FAQCandidate.frequency), FAQCandidate.id)
+        .limit(limit)
+    )
+    return PublishedFAQResponse(
+        items=[
+            PublicFAQItem(
+                id=row.id,
+                category=row.category,
+                question=row.normalized_question,
+                answer=row.answer,
+            )
+            for row in result.scalars()
         ]
     )
 
