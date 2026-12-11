@@ -49,6 +49,15 @@ PLATFORM_TERMS: frozenset[str] = frozenset(
         "индикатор",
         "электрич",
         "запуска",
+        "livi",
+        "stemax",
+        "ridom",
+        "security hub",
+        "астра-ри-м",
+        "астра-прайм",
+        "полисервис",
+        "магнитоконтакт",
+        "panda",
     }
 )
 

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 from faq_workbench.database import FAQQuestion
 from faq_workbench.services.embeddings import cosine_similarity
+from faq_workbench.services.privacy import redact_personal_data
 
 
 @dataclass
@@ -18,16 +19,16 @@ class SemanticQuestionGroup:
 
     def analysis_input(self) -> dict[str, object]:
         payload: dict[str, object] = {
-            "text": self.representative.question_text,
-            "frequency": self.frequency,
+            "text": redact_personal_data(self.representative.question_text),
+            "frequency": min(self.frequency, 100_000),
             "variants": [
-                question.question_text
+                redact_personal_data(question.question_text)
                 for question in self.members
                 if question.id != self.representative.id
             ][:5],
         }
         answer_context = [
-            answer
+            redact_personal_data(answer)
             for question in self.members
             for answer in (getattr(question, "answer_examples", None) or [])
         ][:5]

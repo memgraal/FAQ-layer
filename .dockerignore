@@ -1,0 +1,8 @@
+*
+!pyproject.toml
+!alembic.ini
+!faq_workbench/
+!faq_workbench/**
+!migrations/
+!migrations/**
+**/__pycache__

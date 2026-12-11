@@ -72,7 +72,7 @@ class _CandidateSession:
         self.candidate = candidate
         self.committed = False
 
-    async def get(self, _model, _candidate_id):
+    async def get(self, _model: object, _candidate_id: int, *, with_for_update: bool) -> FAQCandidate:
         return self.candidate
 
     async def commit(self):

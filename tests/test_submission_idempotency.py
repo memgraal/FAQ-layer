@@ -1,7 +1,7 @@
 from uuid import uuid4
 
 import pytest
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from starlette.requests import Request
 
 from faq_workbench.api import submit_question
@@ -41,7 +41,10 @@ class FakeSession:
 
 
 def _test_request() -> Request:
-    return Request({"type": "http", "method": "POST", "path": "/api/questions", "headers": []})
+    app: FastAPI = FastAPI()
+    app.state.session_factory = None
+    app.state.ai_client = None
+    return Request({"type": "http", "method": "POST", "path": "/api/questions", "headers": [], "app": app})
 
 
 @pytest.mark.asyncio
@@ -65,7 +68,7 @@ async def test_reusing_event_id_for_different_question_rolls_back_new_aggregate(
 @pytest.mark.asyncio
 async def test_unrelated_question_is_acknowledged_without_database_work():
     session = FakeSession([])
-    payload = QuestionSubmission(question="Какая погода завтра?")
+    payload = QuestionSubmission(question="Как пройти к ЗАГСу? +7 999 123-45-67")
 
     result = await submit_question(
         payload,

@@ -32,7 +32,9 @@ class _Session:
     async def execute(self, _statement: object) -> _Rows:
         return _Rows([self.candidate])
 
-    async def get(self, _model: object, _candidate_id: int) -> FAQCandidate:
+    async def get(
+        self, _model: object, _candidate_id: int, *, with_for_update: bool
+    ) -> FAQCandidate:
         return self.candidate
 
     async def commit(self) -> None:

@@ -46,14 +46,16 @@ jobs:
           python -m pip install -e ".[test,lint]"
       - name: Lint
         run: python -m ruff check faq_workbench tests
-      - name: Test
-        run: python -m pytest -q tests
-      - name: Compile Python sources
-        run: python -m compileall -q faq_workbench tests migrations
       - name: Validate database migrations
         env:
           FAQ_DATABASE_URL: postgresql+asyncpg://sss_faq:ci-password@127.0.0.1:5432/sss_faq
         run: alembic upgrade head
+      - name: Test
+        env:
+          FAQ_TEST_DATABASE_URL: postgresql+asyncpg://sss_faq:ci-password@127.0.0.1:5432/sss_faq
+        run: python -m pytest -q tests
+      - name: Compile Python sources
+        run: python -m compileall -q faq_workbench tests migrations
 
   container:
     name: Build FAQ Workbench container

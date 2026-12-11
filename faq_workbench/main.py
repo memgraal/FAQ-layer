@@ -1,6 +1,7 @@
 """Standalone API service for collecting and publishing FAQ questions."""
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import logging
 import re
 from time import perf_counter
@@ -16,6 +17,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from faq_workbench.api import router
+from faq_workbench.api.questions import run_analysis_scheduler
 from faq_workbench.database import create_database
 from faq_workbench.logging_config import configure_logging, log_event, request_id_context
 from faq_workbench.rate_limit import rate_limiter
@@ -40,9 +42,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # return an opaque 503 instead of reaching the AI service.
         trust_env=False,
     )
+    scheduler: asyncio.Task[None] = asyncio.create_task(
+        run_analysis_scheduler(session_factory, app.state.ai_client)
+    )
     try:
         yield
     finally:
+        scheduler.cancel()
+        with suppress(asyncio.CancelledError):
+            await scheduler
         await app.state.ai_client.aclose()
         await engine.dispose()
 
@@ -109,7 +117,7 @@ async def request_logging(
             logging.INFO,
             "http.request_completed",
             method=request.method,
-            path=request.url.path,
+            path=getattr(request.scope.get("route"), "path", "<unmatched>"),
             status_code=response.status_code,
             duration_ms=round((perf_counter() - started) * 1000, 2),
         )
@@ -120,7 +128,7 @@ async def request_logging(
             logging.ERROR,
             "http.request_failed",
             method=request.method,
-            path=request.url.path,
+            path=getattr(request.scope.get("route"), "path", "<unmatched>"),
             duration_ms=round((perf_counter() - started) * 1000, 2),
             error_type=type(exc).__name__,
         )

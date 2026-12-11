@@ -10,7 +10,9 @@ from faq_workbench.database import FAQCandidate, FAQQuestion, FAQQuestionEvent
 from faq_workbench.dependencies import get_session, require_faq_admin
 from faq_workbench.logging_config import log_event
 from faq_workbench.schemas import (
+    CandidateCreate,
     CandidateListResponse,
+    CandidatePublication,
     CandidatePublicationResponse,
     CandidateResponse,
     QuestionFrequency,
@@ -20,6 +22,39 @@ from faq_workbench.schemas import (
 router = APIRouter(prefix="/admin/faq", tags=["FAQ"])
 logger = logging.getLogger("faq_workbench.api")
 _admin_dependencies = [Depends(require_faq_admin)]
+
+
+@router.post("/candidates", dependencies=_admin_dependencies, status_code=201, response_model=CandidateResponse)
+async def create_candidate(
+    payload: CandidateCreate,
+    session: AsyncSession = Depends(get_session),
+) -> CandidateResponse:
+    candidate: FAQCandidate = FAQCandidate(
+        category=payload.category,
+        normalized_question=payload.question,
+        answer=payload.answer,
+        frequency=0,
+        faq_score=0,
+        priority="проверить",
+        rationale="Добавлен администратором.",
+        source_indexes=[],
+        is_published=False,
+    )
+    session.add(candidate)
+    await session.flush()
+    result: CandidateResponse = CandidateResponse(
+        id=candidate.id,
+        category=candidate.category,
+        question=candidate.normalized_question,
+        answer=candidate.answer,
+        frequency=candidate.frequency,
+        score=candidate.faq_score,
+        priority=candidate.priority,
+        rationale=candidate.rationale,
+    )
+    await session.commit()
+    log_event(logger, logging.INFO, "faq.candidate_created", candidate_id=result.id)
+    return result
 
 
 @router.get("/candidates", dependencies=_admin_dependencies, response_model=CandidateListResponse)
@@ -75,15 +110,21 @@ async def get_question_frequencies(
 async def publish_candidate(
     candidate_id: int,
     session: AsyncSession = Depends(get_session),
+    payload: CandidatePublication | None = None,
 ) -> CandidatePublicationResponse:
-    candidate = await session.get(FAQCandidate, candidate_id)
+    changes: CandidatePublication = payload or CandidatePublication()
+    candidate: FAQCandidate | None = await session.get(FAQCandidate, candidate_id, with_for_update=True)
     if candidate is None:
         raise HTTPException(status_code=404, detail="Кандидат FAQ не найден.")
-    if not candidate.answer.strip():
+    answer: str = changes.answer or candidate.answer
+    if not answer.strip():
         raise HTTPException(
             status_code=422,
             detail="Нельзя опубликовать FAQ без проверенного ответа.",
         )
+    candidate.answer = answer
+    candidate.normalized_question = changes.question or candidate.normalized_question
+    candidate.category = changes.category or candidate.category
     candidate.is_published = True
     await session.commit()
     log_event(logger, logging.INFO, "faq.candidate_published", candidate_id=candidate_id)
@@ -99,7 +140,7 @@ async def unpublish_candidate(
     candidate_id: int,
     session: AsyncSession = Depends(get_session),
 ) -> CandidatePublicationResponse:
-    candidate = await session.get(FAQCandidate, candidate_id)
+    candidate: FAQCandidate | None = await session.get(FAQCandidate, candidate_id, with_for_update=True)
     if candidate is None:
         raise HTTPException(status_code=404, detail="Кандидат FAQ не найден.")
     candidate.is_published = False

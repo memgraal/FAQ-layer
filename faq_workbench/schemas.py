@@ -1,9 +1,9 @@
 """Pydantic DTOs for the standalone FAQ HTTP API."""
 
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from faq_workbench.enums import FAQCategory, FAQPriority
 
@@ -36,6 +36,22 @@ class CandidateResponse(StrictModel):
     rationale: str
     source_questions: list[dict[str, object]] = Field(default_factory=list)
     published: bool = False
+
+
+FAQQuestionText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1_000)]
+FAQAnswerText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4_000)]
+
+
+class CandidateCreate(StrictModel):
+    category: FAQCategory
+    question: FAQQuestionText
+    answer: FAQAnswerText
+
+
+class CandidatePublication(StrictModel):
+    category: FAQCategory | None = None
+    question: FAQQuestionText | None = None
+    answer: FAQAnswerText | None = None
 
 
 class PublicFAQItem(StrictModel):
